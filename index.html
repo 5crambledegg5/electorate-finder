@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Electorate Finder (AU)</title>
+  <style>
+    :root{--fg:#111;--muted:#6b7280;--line:#e5e7eb;--accent:#111;}
+    *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Inter,Arial,sans-serif;background:#fff;color:var(--fg);} 
+    .wrap{min-height:100svh;display:grid;place-items:center;padding:24px}
+    .card{width:100%;max-width:720px}
+    .title{font-weight:600;font-size:clamp(24px,4vw,32px);margin:0 0 8px}
+    .subtitle{color:var(--muted);margin:0 0 24px;font-size:14px}
+    .bar{position:relative}
+    input[type="text"]{width:100%;font:inherit;font-size:18px;line-height:1.2;padding:16px 48px 16px 16px;border:1px solid var(--line);border-radius:14px;outline:none}
+    input[type="text"]:focus{border-color:var(--accent)}
+    .pill{position:absolute;right:8px;top:8px;border:1px solid var(--line);color:var(--muted);padding:6px 10px;border-radius:999px;font-size:12px}
+    .suggestions{position:absolute;z-index:20;inset-inline:0;top:calc(100% + 6px);background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 12px 24px rgba(0,0,0,.08);overflow:hidden;max-height:320px;overflow:auto;display:none}
+    .suggestions.show{display:block}
+    .s-item{padding:12px 14px;cursor:pointer;font-size:15px;border-top:1px solid var(--line)}
+    .s-item:first-child{border-top:none}
+    .s-item small{display:block;color:var(--muted);font-size:12px;margin-top:4px}
+    .s-item:hover{background:#f9fafb}
+    .result{margin-top:18px;border:1px solid var(--line);border-radius:14px;padding:16px}
+    .row{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+    .label{min-width:160px;color:#374151;font-size:13px}
+    .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
+    .muted{color:var(--muted)}
+    .foot{margin-top:10px;color:var(--muted);font-size:12px}
+    .err{color:#b91c1c}
+    .spinner{width:16px;height:16px;border:2px solid #e5e7eb;border-top-color:#111;border-radius:50%;display:inline-block;animation:spin 1s linear infinite;vertical-align:-3px;margin-right:6px}
+    @keyframes spin{to{transform:rotate(360deg)}}
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <section class="card">
+      <h1 class="title">Which electorate am I in?</h1>
+      <p class="subtitle">Minimalist lookup for Australian addresses → electorate → MP → property holdings.</p>
+      <div class="bar">
+        <input id="addr" type="text" inputmode="search" autocomplete="off" spellcheck="false" placeholder="Start typing your Australian address…" aria-label="Australian address" />
+        <span class="pill">AU only</span>
+        <div id="sugs" class="suggestions" role="listbox" aria-label="Address suggestions"></div>
+      </div>
+      <div id="out"></div>
+    </section>
+  </main>
+
+<script>
+// ░░░ Configure your API keys ░░░
+const GEOAPIFY_KEY = "YOUR_GEOAPIFY_KEY"; // https://myprojects.geoapify.com — free tier available
+const OPENAUSTRALIA_KEY = "YOUR_OPENAUSTRALIA_KEY"; // https://www.openaustralia.org.au/api/
+
+// ── Minimal helpers
+const $ = sel => document.querySelector(sel);
+const out = $('#out');
+const sugs = $('#sugs');
+const input = $('#addr');
+let debounceId = null;
+let lastResults = [];
+
+function setOutput(html){ out.innerHTML = html; }
+function showError(msg){ setOutput(`<p class="err">${msg}</p>`); }
+
+// ── Autocomplete (Geoapify)
+async function fetchSuggestions(q){
+  const url = new URL('https://api.geoapify.com/v1/geocode/autocomplete');
+  url.searchParams.set('text', q);
+  url.searchParams.set('filter', 'countrycode:au'); // AU only
+  url.searchParams.set('format', 'json');
+  url.searchParams.set('apiKey', GEOAPIFY_KEY);
+  const res = await fetch(url, {headers: {"Accept":"application/json"}});
+  if(!res.ok) throw new Error('Geoapify error');
+  const data = await res.json();
+  return (data.results||[]).map(r => ({
+    id: r.place_id || `${r.lat},${r.lon}`,
+    label: r.formatted || [r.address_line1, r.address_line2].filter(Boolean).join(', '),
+    city: r.city,
+    state: r.state,
+    postcode: r.postcode,
+    country_code: (r.country_code||'').toLowerCase(),
+    lat: r.lat,
+    lon: r.lon
+  }));
+}
+
+function renderSuggestions(list){
+  if(!list.length){ sugs.classList.remove('show'); sugs.innerHTML=''; return; }
+  sugs.innerHTML = list.map((r,i)=>`<div class="s-item" role="option" data-i="${i}">
+    <div>${r.label}</div>
+    <small>${[r.city,r.state,r.postcode].filter(Boolean).join(' • ')}</small>
+  </div>`).join('');
+  sugs.classList.add('show');
+}
+
+sugs.addEventListener('click', (e)=>{
+  const el = e.target.closest('.s-item');
+  if(!el) return;
+  const idx = +el.dataset.i;
+  const choice = lastResults[idx];
+  sugs.classList.remove('show');
+  input.value = choice.label;
+  handleChosenAddress(choice);
+});
+
+input.addEventListener('input', () => {
+  const q = input.value.trim();
+  sugs.classList.remove('show');
+  if(debounceId) clearTimeout(debounceId);
+  if(q.length < 4){ return; }
+  debounceId = setTimeout(async ()=>{
+    try{
+      const list = await fetchSuggestions(q);
+      lastResults = list;
+      renderSuggestions(list);
+    }catch(err){ /* silent */ }
+  }, 220);
+});
+
+// ── Pipeline once an address is selected
+async function handleChosenAddress(sel){
+  if((sel.country_code||'') !== 'au') return showError('Please pick an Australian address.');
+  setOutput(`<div class="result"><span class="spinner"></span><span class="muted">Looking up electorate…</span></div>`);
+  try{
+    const division = await getDivisionFromPoint(sel.lon, sel.lat);
+    if(!division) return showError('Could not resolve electorate for that location.');
+    setOutput(`<div class="result"><div class="row"><span class="label">Address</span><span class="mono">${escapeHtml(sel.label)}</span></div>
+      <div class="row"><span class="label">Electorate</span><strong>${escapeHtml(division.name)}</strong> <span class="muted">(${escapeHtml(division.state)})</span></div>
+      <div class="row"><span class="label">Member of Parliament</span><span id="mpRow"><span class="spinner"></span><span class="muted">Fetching MP…</span></span></div>
+      <div class="row"><span class="label">Properties</span><span id="propRow" class="muted">Waiting for MP…</span></div>
+      <div class="foot">Sources: ABS CED 2025 service; OpenAustralia API; Open Politics (Register of Interests). See site footer for links.</div>
+    </div>`);
+    const mp = await getMPForDivision(division.name);
+    const mpHtml = mp ? `${escapeHtml(mp.full_name)} <span class="muted">(${escapeHtml(mp.party)})</span>` : 'No MP found';
+    document.getElementById('mpRow').innerHTML = mpHtml;
+    if(!mp){ document.getElementById('propRow').textContent = '—'; return; }
+    const counts = await getPropertyCounts(mp.full_name);
+    if(counts){
+      const link = escapeHtml(counts.sourceUrl);
+      const text = `${counts.residential} residential • ${counts.investment} investment${counts.other?` • ${counts.other} other`:''}`;
+      document.getElementById('propRow').innerHTML = `${text} <a href="${link}" target="_blank" rel="noopener">(details)</a>`;
+    }else{
+      document.getElementById('propRow').innerHTML = `Not found <span class="muted">(try later)</span>`;
+    }
+  }catch(err){
+    showError('Something went wrong. Try another address.');
+    console.error(err);
+  }
+}
+
+// ── ABS CED (ArcGIS) point-in-polygon
+async function getDivisionFromPoint(lon, lat){
+  const url = new URL('https://geo.abs.gov.au/arcgis/rest/services/ASGS2025/CED/MapServer/0/query');
+  const geom = { x: lon, y: lat, spatialReference: { wkid: 4326 } };
+  url.searchParams.set('f','json');
+  url.searchParams.set('geometry', JSON.stringify(geom));
+  url.searchParams.set('geometryType','esriGeometryPoint');
+  url.searchParams.set('inSR','4326');
+  url.searchParams.set('spatialRel','esriSpatialRelIntersects');
+  url.searchParams.set('outFields','ced_name_2025,ced_code_2025,state_name_2021');
+  url.searchParams.set('returnGeometry','false');
+  const res = await fetch(url);
+  if(!res.ok) throw new Error('ABS ArcGIS error');
+  const data = await res.json();
+  const f = (data.features||[])[0];
+  if(!f) return null;
+  const at = f.attributes||{};
+  return { name: at.ced_name_2025, code: at.ced_code_2025, state: at.state_name_2021 };
+}
+
+// ── OpenAustralia: get MP for a division
+async function getMPForDivision(division){
+  const url = new URL('https://www.openaustralia.org.au/api/getRepresentative');
+  url.searchParams.set('key', OPENAUSTRALIA_KEY);
+  url.searchParams.set('division', division);
+  url.searchParams.set('output','js'); // JSON
+  const res = await fetch(url);
+  if(!res.ok) throw new Error('OpenAustralia error');
+  const data = await res.json();
+  const item = Array.isArray(data) ? data[0] : data;
+  if(!item) return null;
+  return { full_name: item.full_name || `${item.first_name} ${item.last_name}`.trim(), party: item.party || '' };
+}
+
+// ── Open Politics: parse "Real estate" table for the MP (48th → fallback 47th)
+async function getPropertyCounts(fullName){
+  const slug = slugify(fullName);
+  const urls = [
+    `https://openpolitics.au/48/${slug}`,
+    `https://openpolitics.au/47/${slug}`
+  ];
+  for(const url of urls){
+    try{
+      const html = await (await fetch(url, {mode:'cors'})).text();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      // Find the "Real estate" section table
+      const headings = Array.from(doc.querySelectorAll('h2, h3, h4')); // flexible
+      let table = null;
+      for(const h of headings){
+        if(/real\s*estate/i.test(h.textContent||'')){
+          // move forward to find the next table
+          let n = h.nextElementSibling;
+          while(n && n.tagName.toLowerCase() !== 'table'){ n = n.nextElementSibling; }
+          if(n && n.tagName.toLowerCase() === 'table'){ table = n; break; }
+        }
+      }
+      if(!table) continue;
+      const rows = Array.from(table.querySelectorAll('tbody tr'));
+      let residential=0, investment=0, other=0;
+      for(const r of rows){
+        const cells = r.querySelectorAll('td');
+        if(cells.length < 5) continue;
+        const person = (cells[2].textContent||'').trim().toLowerCase();
+        if(person !== 'self') continue; // avoid double-counting partner/children rows
+        const purpose = (cells[4].textContent||'').toLowerCase();
+        if(purpose.includes('investment')) investment++;
+        else if(purpose.includes('residential')) residential++;
+        else other++;
+      }
+      return { residential, investment, other, sourceUrl: url };
+    }catch(e){ /* try next url */ }
+  }
+  return null;
+}
+
+// ── util
+function slugify(name){
+  return name
+    .normalize('NFKD').replace(/[\u0300-\u036f]/g,'') // strip diacritics
+    .replace(/[^a-zA-Z0-9\s\-']/g,'')
+    .replace(/'/g,'')
+    .trim().toLowerCase()
+    .replace(/\s+/g,'-')
+    .replace(/-+/g,'-');
+}
+function escapeHtml(s){
+  return String(s).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;','\'':'&#39;'}[ch]));
+}
+</script>
+
+<footer style="position:fixed;inset-inline:0;bottom:10px;text-align:center;font-size:12px;color:#6b7280">
+  <span>Data sources: </span>
+  <a href="https://apidocs.geoapify.com/docs/geocoding/address-autocomplete/" target="_blank" rel="noopener">Geoapify Autocomplete</a> •
+  <a href="https://geo.abs.gov.au/arcgis/rest/services/ASGS2025/CED/MapServer" target="_blank" rel="noopener">ABS CED 2025</a> •
+  <a href="https://www.openaustralia.org.au/api/" target="_blank" rel="noopener">OpenAustralia API</a> •
+  <a href="https://openpolitics.au/" target="_blank" rel="noopener">Open Politics</a>
+</footer>
+</body>
+</html>
